@@ -1,0 +1,10 @@
+/// Motion graphics as code, rendered straight to H.264 by a damage-tracking CPU pipeline.
+Package {
+    name: "hemomotion"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "text.font", source: .Blood },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "math", source: .Blood },
+    ]
+}

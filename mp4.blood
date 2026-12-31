@@ -1,0 +1,188 @@
+/// A minimal MP4 writer: one H.264 track, constant frame rate, index before data.
+namespace hemomotion.mp4
+
+/// The video would need 64-bit file offsets.
+@derive(Show)
+pub struct TooLarge { pub bytes: u64 }
+
+priv fn u32be(mut o: Vec<u8>, v: u64) {
+    o.push((v >> 24).to_u8())
+    o.push((v >> 16).to_u8())
+    o.push((v >> 8).to_u8())
+    o.push(v.to_u8())
+}
+
+priv fn u16be(mut o: Vec<u8>, v: u64) {
+    o.push((v >> 8).to_u8())
+    o.push(v.to_u8())
+}
+
+priv fn zeros(mut o: Vec<u8>, n: u64) {
+    for _ in 0..n { o.push(0) }
+}
+
+/// Write a box: `body` appends its contents, then the size is patched in.
+priv fn atom(mut o: Vec<u8>, name: str, body: (mut Vec<u8>) -> ()) {
+    let at = o.len()
+    u32be(mut o, 0)
+    o.push_bytes(name)
+    body(mut o)
+    let n = o.len() - at
+    o[at] = (n >> 24).to_u8()
+    o[at + 1] = (n >> 16).to_u8()
+    o[at + 2] = (n >> 8).to_u8()
+    o[at + 3] = n.to_u8()
+}
+
+priv fn matrix(mut o: Vec<u8>) {
+    for v in [0x10000u64, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000] { u32be(mut o, v) }
+}
+
+/// Everything before the sample data. `sizes` holds each frame's bytes; every `gop`th is a keyframe.
+pub fn header(c: hemomotion.h264.Config, sizes: [u64], gop: u64) -> Vec<u8> fails { TooLarge } {
+    let total: u64 = 0
+    for s in sizes { total += s }
+    if total > 4_000_000_000 { fail TooLarge { bytes: total } }
+    let n = sizes.len()
+    let sps = hemomotion.h264.sps(c)
+    let pps = hemomotion.h264.pps(c)
+    // Timescale is frames x 1000, so a frame lasts exactly 1000 ticks.
+    let scale = c.fps * 1000
+    let ticks = n * 1000
+    let o: Vec<u8> = []
+    atom(mut o, "ftyp") { mut o =>
+        o.push_bytes("isom")
+        u32be(mut o, 512)
+        o.push_bytes("isomiso2avc1mp41")
+    }
+    let chunk_at: u64 = 0
+    atom(mut o, "moov") { mut o =>
+        atom(mut o, "mvhd") { mut o =>
+            zeros(mut o, 12)
+            u32be(mut o, scale)
+            u32be(mut o, ticks)
+            u32be(mut o, 0x10000)
+            u16be(mut o, 0x100)
+            zeros(mut o, 10)
+            matrix(mut o)
+            zeros(mut o, 24)
+            u32be(mut o, 2)
+        }
+        atom(mut o, "trak") { mut o =>
+            atom(mut o, "tkhd") { mut o =>
+                u32be(mut o, 3)
+                zeros(mut o, 8)
+                u32be(mut o, 1)
+                zeros(mut o, 4)
+                u32be(mut o, ticks)
+                zeros(mut o, 16)
+                matrix(mut o)
+                u32be(mut o, c.width << 16)
+                u32be(mut o, c.height << 16)
+            }
+            atom(mut o, "mdia") { mut o =>
+                atom(mut o, "mdhd") { mut o =>
+                    zeros(mut o, 12)
+                    u32be(mut o, scale)
+                    u32be(mut o, ticks)
+                    u32be(mut o, 0x55C4_0000)
+                }
+                atom(mut o, "hdlr") { mut o =>
+                    zeros(mut o, 8)
+                    o.push_bytes("vide")
+                    zeros(mut o, 12)
+                    o.push_bytes("hemomotion")
+                    o.push(0)
+                }
+                atom(mut o, "minf") { mut o =>
+                    atom(mut o, "vmhd") { mut o =>
+                        u32be(mut o, 1)
+                        zeros(mut o, 8)
+                    }
+                    atom(mut o, "dinf") { mut o =>
+                        atom(mut o, "dref") { mut o =>
+                            u32be(mut o, 0)
+                            u32be(mut o, 1)
+                            atom(mut o, "url ") { mut o => u32be(mut o, 1) }
+                        }
+                    }
+                    atom(mut o, "stbl") { mut o =>
+                        atom(mut o, "stsd") { mut o =>
+                            u32be(mut o, 0)
+                            u32be(mut o, 1)
+                            atom(mut o, "avc1") { mut o =>
+                                zeros(mut o, 6)
+                                u16be(mut o, 1)
+                                zeros(mut o, 16)
+                                u16be(mut o, c.width)
+                                u16be(mut o, c.height)
+                                u32be(mut o, 0x48_0000)
+                                u32be(mut o, 0x48_0000)
+                                u32be(mut o, 0)
+                                u16be(mut o, 1)
+                                zeros(mut o, 32)
+                                u16be(mut o, 24)
+                                u16be(mut o, 0xFFFF)
+                                atom(mut o, "avcC") { mut o =>
+                                    o.push(1)
+                                    o.push(sps[1])
+                                    o.push(sps[2])
+                                    o.push(sps[3])
+                                    o.push(255) // 4-byte NAL lengths
+                                    o.push(225)
+                                    u16be(mut o, sps.len())
+                                    o.push_bytes(sps)
+                                    o.push(1)
+                                    u16be(mut o, pps.len())
+                                    o.push_bytes(pps)
+                                }
+                                atom(mut o, "colr") { mut o =>
+                                    o.push_bytes("nclx")
+                                    u16be(mut o, 1)
+                                    u16be(mut o, 13)
+                                    u16be(mut o, 1)
+                                    o.push(0)
+                                }
+                            }
+                        }
+                        atom(mut o, "stts") { mut o =>
+                            u32be(mut o, 0)
+                            u32be(mut o, 1)
+                            u32be(mut o, n)
+                            u32be(mut o, 1000)
+                        }
+                        atom(mut o, "stss") { mut o =>
+                            u32be(mut o, 0)
+                            u32be(mut o, (n + gop - 1) / gop)
+                            for k in 0..(n + gop - 1) / gop { u32be(mut o, k * gop + 1) }
+                        }
+                        atom(mut o, "stsc") { mut o =>
+                            u32be(mut o, 0)
+                            u32be(mut o, 1)
+                            u32be(mut o, 1)
+                            u32be(mut o, n)
+                            u32be(mut o, 1)
+                        }
+                        atom(mut o, "stsz") { mut o =>
+                            u32be(mut o, 0)
+                            u32be(mut o, 0)
+                            u32be(mut o, n)
+                            for s in sizes { u32be(mut o, s) }
+                        }
+                        atom(mut o, "stco") { mut o =>
+                            u32be(mut o, 0)
+                            u32be(mut o, 1)
+                            chunk_at = o.len()
+                            u32be(mut o, 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let data = o.len() + 8
+    for k in 0..4u64 { o[chunk_at + k] = (data >> (24 - 8 * k)).to_u8() }
+    u32be(mut o, total + 8)
+    o.push_bytes("mdat")
+    o
+}

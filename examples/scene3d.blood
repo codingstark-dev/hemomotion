@@ -1,0 +1,30 @@
+/// motion-js `examples/scene3d.js`: a spinning flat-shaded icosahedron with a caption.
+namespace hemomotion.examples.scene3d
+
+pub struct Gem { mesh: hemomotion.Mesh }
+
+impl hemomotion.Draw for Gem {
+    fn draw(art: Gem, mut c: hemomotion.Ctx, f: f64) { paint(mut c, f, art.mesh) }
+}
+
+fn paint(mut c: hemomotion.Ctx, f: f64, gem: hemomotion.Mesh) {
+    let v = hemomotion.View {
+        rx: f * 0.02, ry: f * 0.03, scale: hemomotion.spring(f, c.fps, damping: 12.0),
+        eye: math.DVec3.new(0.0, 1.5, 6.0), fov: 40.0,
+        sky: hemomotion.linear(0xffffff, 1.2), ground: hemomotion.linear(0x223322, 1.2),
+        sun: hemomotion.linear(0xffffff, 2.0), sun_at: math.DVec3.new(3.0, 5.0, 4.0),
+    }
+    c.mesh(gem, 0x3dff7a, v, 0.0, 420.0, 1080.0)
+    c.text("3D via three.js", 540.0, 1560.0, c.font("Helvetica Neue", 70.0, 700), hemomotion.rgb(0xffffff), align: .Center)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let scene = hemomotion.Scene {
+            frames: 300,
+            background: hemomotion.rgb(0x0a0b0c),
+            fonts: [hemomotion.FontFile { family: "Helvetica Neue", path: "/System/Library/Fonts/HelveticaNeue.ttc", weight: 700, index: 1 }],
+        }
+        hemomotion.run(scene, Gem { mesh: hemomotion.icosphere(1.4) })
+    }
+}

@@ -1,0 +1,105 @@
+/// Pure timing and layout helpers. The frame number is the only clock.
+namespace hemomotion
+
+/// Linear map of `f` from [a, b] to [x, y], clamped.
+pub fn lerp(f: f64, a: f64, b: f64, x: f64, y: f64) -> f64 {
+    if a == b { return if f < a { x } else { y } }
+    x + (y - x) * std.num.clamp((f - a) / (b - a), 0.0, 1.0)
+}
+
+pub fn ease_linear(t: f64) -> f64 { t }
+pub fn ease_in(t: f64) -> f64 { t * t * t }
+pub fn ease_out(t: f64) -> f64 { 1.0 - ease_in(1.0 - t) }
+pub fn ease_in_out(t: f64) -> f64 { if t < 0.5 { 4.0 * t * t * t } else { 1.0 - ease_in(2.0 - 2.0 * t) / 2.0 } }
+
+/// Piecewise map through `(xs[i], ys[i])`, clamped at both ends.
+pub fn interp(f: f64, xs: [f64], ys: [f64], ease: fn(f64) -> f64) -> f64 {
+    if f <= xs[0] { return ys[0] }
+    for i in 1..xs.len() {
+        if f <= xs[i] { return ys[i - 1] + (ys[i] - ys[i - 1]) * ease((f - xs[i - 1]) / (xs[i] - xs[i - 1])) }
+    }
+    ys[ys.len() - 1]
+}
+
+/// Spring constants, set by name: `spring(f, fps, damping: 12.0)`.
+@derive(Copy)
+pub struct SpringOpts { pub mass: f64 = 1.0, pub stiffness: f64 = 100.0, pub damping: f64 = 10.0 }
+
+/// Damped spring from 0 to 1 starting at frame 0, in closed form.
+/// Defaults and curves match motion-js and Remotion. (`pkg/motion` springs take duration and bounce.)
+pub fn spring(frame: f64, fps: f64, o: SpringOpts = SpringOpts {}) -> f64 {
+    let SpringOpts { mass, stiffness, damping } = o
+    if frame <= 0.0 { return 0.0 }
+    let t = frame / fps
+    let w0 = (stiffness / mass).sqrt()
+    let z = damping / (2.0 * (stiffness * mass).sqrt())
+    if z < 1.0 {
+        let wd = w0 * (1.0 - z * z).sqrt()
+        1.0 - (-z * w0 * t).exp() * ((wd * t).cos() + (z * w0 / wd) * (wd * t).sin())
+    } else if z == 1.0 {
+        1.0 - (-w0 * t).exp() * (1.0 + w0 * t)
+    } else {
+        let q = (z * z - 1.0).sqrt()
+        let r1 = -w0 * (z - q)
+        let r2 = -w0 * (z + q)
+        1.0 - (r2 * (r1 * t).exp() - r1 * (r2 * t).exp()) / (r2 - r1)
+    }
+}
+
+/// Deterministic noise in [0, 1]; the same values as motion-js.
+@overflow(wrap)
+pub fn hash(a: i32, b: i32 = 0, c: i32 = 0) -> f64 {
+    let h: u32 = (a * 374_761_393 + b * 668_265_263 + c * 2_147_483_647).to_u32()
+    h = (h ^ (h >> 13)) * 1_274_126_177
+    (h ^ (h >> 16)).to_f64() / 4_294_967_295.0
+}
+
+/// Left edge of each of `widths` laid in a row with `gap`, centred on `cx`.
+pub fn row(widths: [f64], gap: f64, cx: f64) -> Vec<f64> {
+    let total = gap * (widths.len().to_f64() - 1.0)
+    for w in widths { total += w }
+    let x = cx - total / 2.0
+    let out: Vec<f64> = []
+    for w in widths {
+        out.push(x)
+        x += w + gap
+    }
+    out
+}
+
+/// Top edge of each of `heights` stacked with `gap`, centred on `cy`.
+pub fn col(heights: [f64], gap: f64, cy: f64) -> Vec<f64> { row(heights, gap, cy) }
+
+/// Centres of `n` cells in `cols` columns, top-left at (x, y).
+pub fn grid(n: u64, cols: u64, cell: f64, gap: f64, x: f64, y: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 0..n {
+        out.push((x + (i % cols).to_f64() * (cell + gap) + cell / 2.0, y + (i / cols).to_f64() * (cell + gap) + cell / 2.0))
+    }
+    out
+}
+
+/// The live scene of a timeline: its index, local frame and duration.
+@derive(Copy)
+pub struct Shot { pub index: u64, pub f: f64, pub dur: f64 }
+
+/// Which of the sorted start frames `from` is live at `f`, in a timeline of `total` frames.
+pub fn scene_at(from: [f64], f: f64, total: f64) -> Option<Shot> {
+    let live: Option<Shot> = .None
+    for i in 0..from.len() {
+        if from[i] <= f {
+            let to = if i + 1 < from.len() { from[i + 1] } else { total }
+            live = .Some(Shot { index: i, f: f - from[i], dur: std.num.max(1.0, to - from[i]) })
+        }
+    }
+    live
+}
+
+test "spring, hash and easing match motion-js" {
+    // Expected values come from running kit/kit.js in Node.
+    assert (spring(10.0, 30.0, mass: 0.6, damping: 12.0) - 1.0147612553157108).abs() < 0.000000001
+    assert (hash(6, 3) - 0.5312850085392792).abs() < 0.000000001
+    assert ease_in_out(0.75) == 0.9375
+    assert interp(5.0, [0.0, 10.0, 20.0], [0.0, 1.0, 5.0], ease_linear) == 0.5
+    assert row([80.0, 80.0], 30.0, 540.0)[1] == 555.0
+}

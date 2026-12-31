@@ -1,0 +1,43 @@
+/// motion-js `examples/scene.js`: a card pops in, a counter climbs, bars grow, a caption sits low.
+namespace hemomotion.examples.scene
+
+const GREEN: u32 = 0x3dff7a
+const RED: u32 = 0xff4d4d
+
+/// This scene prepares nothing.
+pub struct Card {}
+
+impl hemomotion.Draw for Card {
+    fn draw(_art: Card, mut c: hemomotion.Ctx, f: f64) { paint(mut c, f) }
+}
+
+fn paint(mut c: hemomotion.Ctx, f: f64) {
+    let s = hemomotion.spring(f - 4.0, c.fps, damping: 12.0, mass: 0.6)
+    c.pop(s, 540.0, 640.0) { mut c =>
+        c.fill(140.0, 440.0, 800.0, 400.0, hemomotion.rgba(0x0e1012, 0.92), r: 28.0)
+        c.stroke(140.0, 440.0, 800.0, 400.0, hemomotion.rgb(0x3a3f44), 2.0, r: 28.0)
+        c.text("TESTS PASSED", 540.0, 500.0, c.font("Helvetica Neue", 44.0, 700), hemomotion.rgb(0x9aa0a6), align: .Center)
+        let n = hemomotion.lerp(f, 10.0, 70.0, 0.0, 75.0).round().to_u64()
+        c.text("$n%", 540.0, 570.0, c.font("Helvetica Neue", 180.0, 700), hemomotion.rgb(if n >= 75 { RED } else { GREEN }), align: .Center)
+    }
+    let xs = hemomotion.row([80.0, 80.0, 80.0, 80.0, 80.0, 80.0, 80.0], 30.0, 540.0)
+    for i in 0..xs.len() {
+        let t = i.to_f64() * 6.0
+        let h = hemomotion.lerp(f, 40.0 + t, 70.0 + t, 0.0, 120.0 + 60.0 * hemomotion.hash(i.to_i32(), 3))
+        c.fill(xs[i], 1180.0 - h, 80.0, h, hemomotion.rgb(if i == 6 { RED } else { GREEN }), r: 8.0)
+    }
+    c.alpha(hemomotion.lerp(f, 90.0, 100.0, 0.0, 1.0)) { mut c =>
+        c.text("three out of four", 540.0, 1300.0, c.font("Helvetica Neue", 82.0, 800), hemomotion.rgb(0xffffff), align: .Center, stroke_w: 14.0)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let scene = hemomotion.Scene {
+            frames: 150,
+            background: hemomotion.rgb(0x0a0b0c),
+            fonts: [hemomotion.FontFile { family: "Helvetica Neue", path: "/System/Library/Fonts/HelveticaNeue.ttc", weight: 700, index: 1 }],
+        }
+        hemomotion.run(scene, Card {})
+    }
+}

@@ -1,0 +1,220 @@
+/// Fonts and images, loaded once and then only read, plus the colour planes they are painted into.
+namespace hemomotion
+
+/// What a frame is painted for: H.264 planes (Y, Cb, Cr) or a PNG still (R, G, B).
+/// Blending is linear, so painting in Y'CbCr gives the same picture as converting afterwards.
+@derive(Copy, Eq)
+pub enum Target { Video, Still }
+
+/// `color` in the target's planes; video is limited-range BT.709.
+pub fn Target.planes(t: Target, color: Color) -> [u8; 3] {
+    if t is .Still { return [color.r, color.g, color.b] }
+    let r = color.r.to_f64() / 255.0
+    let g = color.g.to_f64() / 255.0
+    let b = color.b.to_f64() / 255.0
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    [(16.0 + 219.0 * y).round().to_u8(), (128.0 + 224.0 * (b - y) / 1.8556).round().to_u8(), (128.0 + 224.0 * (r - y) / 1.5748).round().to_u8()]
+}
+
+/// A font file to register. `index` picks a face of a `.ttc` collection.
+pub struct FontFile { pub family: str, pub path: str, pub weight: u32 = 400, pub index: u32 = 0 }
+
+/// An image file to register under `name`.
+pub struct ImageFile { pub name: str, pub path: str }
+
+/// A decoded image in the target's planes.
+pub struct Picture { pub w: u64, pub h: u64, pub c0: Vec<u8>, pub c1: Vec<u8>, pub c2: Vec<u8>, pub a: Vec<u8> }
+
+struct Face { family: str, weight: u32, id: text.font.FaceId, upm: f64, asc: f64, desc: f64 }
+
+pub struct Fonts { store: text.font.Store, faces: Vec<Face> }
+
+pub struct Assets { pub target: Target, pub fonts: Fonts, pub images: Vec<Picture>, names: Vec<str> }
+
+/// A file that could not be read or understood.
+@derive(Show)
+pub struct BadAsset { pub path: str, pub why: str }
+
+pub fn Assets.empty(target: Target) -> Assets {
+    Assets { target, fonts: Fonts { store: text.font.Store.new(), faces: [] }, images: [], names: [] }
+}
+
+pub fn Assets.load(target: Target, fonts: Vec<FontFile>, images: Vec<ImageFile>) -> Assets needs { std.sys.Fs } fails { BadAsset } {
+    let out = Assets.empty(target)
+    for f in fonts { out.add_font(f)? }
+    for i in images { out.add_image(i)? }
+    out
+}
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { BadAsset } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail BadAsset { path: path.clone(), why: "cannot read it" } }
+}
+
+pub fn Assets.add_font(mut s: Assets, f: FontFile) needs { std.sys.Fs } fails { BadAsset } {
+    let bytes = read(f.path)?
+    let id = s.fonts.store.insert(move bytes, f.index) catch { e => fail BadAsset { path: f.path.clone(), why: e.message() } }
+    let .Some(face) = s.fonts.store.face(id) else { fail BadAsset { path: f.path.clone(), why: "no such face" } }
+    if !(face.outline_format() is .TrueType) { fail BadAsset { path: f.path.clone(), why: "only TrueType outlines are supported" } }
+    let m = face.metrics()
+    let upm = m.units_per_em.to_f64()
+    s.fonts.faces.push(Face { family: f.family.clone(), weight: f.weight, id, upm, asc: m.ascent.to_f64() / upm, desc: m.descent.to_f64().abs() / upm })
+}
+
+pub fn Assets.add_image(mut s: Assets, f: ImageFile) needs { std.sys.Fs } fails { BadAsset } {
+    let bytes = read(f.path)?
+    let img = image.decode(bytes, image.Caps.default()) catch { _ => fail BadAsset { path: f.path.clone(), why: "cannot decode it" } }
+    let n = img.w.to_u64() * img.h.to_u64()
+    let p = Picture { w: img.w.to_u64(), h: img.h.to_u64(), c0: Vec.with_capacity(n), c1: Vec.with_capacity(n), c2: Vec.with_capacity(n), a: Vec.with_capacity(n) }
+    for i in 0..n {
+        let k = s.target.planes(Color { r: img.pixels[i * 4], g: img.pixels[i * 4 + 1], b: img.pixels[i * 4 + 2], a: 1.0 })
+        p.c0.push(k[0])
+        p.c1.push(k[1])
+        p.c2.push(k[2])
+        p.a.push(img.pixels[i * 4 + 3])
+    }
+    s.images.push(move p)
+    s.names.push(f.name.clone())
+}
+
+pub fn Assets.image_index(s: Assets, name: str) -> Option<u64> {
+    for i in 0..s.names.len() {
+        if s.names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Index of the face of `family` whose weight is nearest; the first face if none matches.
+pub fn Fonts.pick(s: Fonts, family: str, weight: u32) -> u32 {
+    let best: u64 = 0
+    let gap: u32 = std.u32.MAX
+    for i in 0..s.faces.len() {
+        let w = s.faces[i].weight
+        let d = if w > weight { w - weight } else { weight - w }
+        if s.faces[i].family == family && d < gap {
+            best = i
+            gap = d
+        }
+    }
+    best.to_u32()
+}
+
+/// Ascent and descent, in ems.
+pub fn Fonts.metrics(s: Fonts, face: u32) -> (f64, f64) {
+    if face.to_u64() >= s.faces.len() { return (0.8, 0.2) }
+    let f = s.faces.get_view(face.to_u64())
+    if f is .Some(f) { (f.asc, f.desc) } else { (0.8, 0.2) }
+}
+
+/// Call `f(face, glyph, advance in ems)` per character. A character missing from `face` comes from
+/// the first registered face that has it.
+pub fn Fonts.shape(s: Fonts, t: str, face: u32, f: (u32, u32, f64) -> ()) {
+    if s.faces.is_empty() { return }
+    let prev: Option<(u32, u32, f64)> = .None
+    let it = t.chars()
+    while it.next() is .Some(ch) {
+        let cp: u32 = ch
+        let (fi, gid) = s.find(cp, face)
+        let .Some(fc) = s.store.face(s.faces[fi.to_u64()].id) else { continue }
+        let .Some(g) = text.font.GlyphId.from_u32(gid) else { continue }
+        let upm = s.faces[fi.to_u64()].upm
+        if prev is .Some(p) {
+            let k = 0.0
+            if p.0 == fi {
+                if text.font.GlyphId.from_u32(p.1) is .Some(pg) { k = fc.kern_advance(pg, g).to_f64() / upm }
+            }
+            f(p.0, p.1, p.2 + k)
+        }
+        prev = .Some((fi, gid, fc.advance_width(g).to_f64() / upm))
+    }
+    if prev is .Some(p) { f(p.0, p.1, p.2) }
+}
+
+priv fn Fonts.find(s: Fonts, cp: u32, face: u32) -> (u32, u32) {
+    let n = s.faces.len()
+    for i in 0..n + 1 {
+        let k = if i == 0 { face.to_u64() } else { i - 1 }
+        if s.store.face(s.faces[k].id) is .Some(fc) {
+            if fc.glyph_id(cp) is .Some(g) {
+                if g.to_u32() != 0 { return (k.to_u32(), g.to_u32()) }
+            }
+        }
+    }
+    (face, 0)
+}
+
+/// Ink bounds in ems, y up: `[x_min, y_min, x_max, y_max]`.
+pub fn Fonts.bounds(s: Fonts, face: u32, gid: u32) -> Option<[f64; 4]> {
+    let .Some(fc) = s.store.face(s.faces[face.to_u64()].id) else { return .None }
+    let .Some(g) = text.font.GlyphId.from_u32(gid) else { return .None }
+    let b = fc.glyph_bounds(g) catch { _ => .None }
+    let u = s.faces[face.to_u64()].upm
+    if b is .Some(b) { .Some([b.x_min.to_f64() / u, b.y_min.to_f64() / u, b.x_max.to_f64() / u, b.y_max.to_f64() / u]) } else { .None }
+}
+
+// ---------- outlines ----------
+
+/// Flattened glyph outlines: line segments `[x0, y0, x1, y1]` in ems, y down.
+pub struct Outlines { slot: Vec<Vec<u32>>, segs: Vec<Vec<[f32; 4]>> }
+
+struct Flatten { k: f32, x: f32, y: f32, sx: f32, sy: f32, out: Vec<[f32; 4]> }
+
+impl text.font.OutlineSink for Flatten {
+    fn move_to(mut sink: Flatten, x: f32, y: f32) {
+        sink.x = x * sink.k
+        sink.y = -y * sink.k
+        sink.sx = sink.x
+        sink.sy = sink.y
+    }
+    fn line_to(mut sink: Flatten, x: f32, y: f32) {
+        let nx = x * sink.k
+        let ny = -y * sink.k
+        if nx != sink.x || ny != sink.y { sink.out.push([sink.x, sink.y, nx, ny]) }
+        sink.x = nx
+        sink.y = ny
+    }
+    fn quad_to(mut sink: Flatten, cx: f32, cy: f32, x: f32, y: f32) {
+        let ax = sink.x / sink.k
+        let ay = -sink.y / sink.k
+        // Enough chords to stay within 1/4000 em of the curve: 0.05 px at 200 px type.
+        let dev = ((ax - 2.0 * cx + x).abs() + (ay - 2.0 * cy + y).abs()) * sink.k / 4.0
+        let n = std.num.clamp((dev * 4000.0).sqrt().ceil(), 1.0, 16.0)
+        let i: f32 = 1.0
+        while i <= n {
+            let t = i / n
+            let u = 1.0 - t
+            text.font.OutlineSink.line_to(mut sink, u * u * ax + 2.0 * u * t * cx + t * t * x, u * u * ay + 2.0 * u * t * cy + t * t * y)
+            i += 1.0
+        }
+    }
+    fn cubic_to(mut sink: Flatten, _c1x: f32, _c1y: f32, _c2x: f32, _c2y: f32, x: f32, y: f32) { text.font.OutlineSink.line_to(mut sink, x, y) }
+    fn close(mut sink: Flatten) {
+        if sink.x != sink.sx || sink.y != sink.sy { sink.out.push([sink.x, sink.y, sink.sx, sink.sy]) }
+        sink.x = sink.sx
+        sink.y = sink.sy
+    }
+}
+
+/// Flatten every glyph that `frames` draws.
+pub fn Outlines.build(fonts: Fonts, frames: Vec<Vec<Cmd>>) -> Outlines {
+    let out = Outlines { slot: [], segs: [[]] }
+    for f in fonts.faces {
+        let n: u64 = if fonts.store.face(f.id) is .Some(fc) { fc.glyph_count().to_u64() } else { 0 }
+        out.slot.push(Vec.filled(n, 0))
+    }
+    let scratch = text.font.Scratch.new()
+    for cmds in frames {
+        for c in cmds {
+            if !(c.kind is .Glyph | .GlyphRing) || out.slot[c.face.to_u64()][c.id.to_u64()] != 0 { continue }
+            let .Some(fc) = fonts.store.face(fonts.faces[c.face.to_u64()].id) else { continue }
+            let .Some(g) = text.font.GlyphId.from_u32(c.id) else { continue }
+            let sink = Flatten { k: (1.0 / fonts.faces[c.face.to_u64()].upm).to_f32(), x: 0.0, y: 0.0, sx: 0.0, sy: 0.0, out: [] }
+            // A glyph that fails to decode draws as empty, like a missing one.
+            let _ = try fc.outline_into(g, mut scratch, mut sink)
+            out.slot[c.face.to_u64()][c.id.to_u64()] = out.segs.len().to_u32()
+            out.segs.push(sink.out.clone())
+        }
+    }
+    out
+}
+
+pub fn Outlines.of(s: Outlines, face: u32, gid: u32) -> [[f32; 4]] from { s } { s.segs[s.slot[face.to_u64()][gid.to_u64()].to_u64()].view_of() }

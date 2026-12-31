@@ -1,0 +1,672 @@
+/// Antialiased painting of commands into one strip: a macroblock row (or any run of rows) of packed
+/// pixels. Only the asked-for column span is touched, and the result of a pixel
+/// never depends on where that span starts, so repainting a damaged part matches the whole.
+namespace hemomotion
+
+/// `Strip.solid` of a block whose pixels are in `px`.
+pub const PAINTED: u32 = 0xFFFFFFFF
+
+pub struct Strip {
+    pub w: u64
+    pub rows: u64
+    /// Four bytes per pixel: the target's three planes, then one unused.
+    pub px: Vec<u8>
+    /// Per 16x16 block of a 16-row strip: the packed colour of a block that has only one and was
+    /// not painted, else `PAINTED`. Empty when everything is to be painted.
+    pub solid: Vec<u32>
+    /// Signed-area cells of the row in hand, four lanes each: colour times coverage, then coverage.
+    /// Zero between uses, like `marks`, which has a bit per cell written.
+    acc: Vec<f32>
+    marks: Vec<u64>
+    // Scratch.
+    dist: Vec<f32>
+    near: Vec<u64>
+    edges: Vec<Edge>
+}
+
+pub fn Strip.new(w: u64, rows: u64) -> Strip {
+    Strip { w, rows, px: Vec.filled(w * rows * 4, 0), solid: [], acc: Vec.filled((w + 4) * 4, 0.0), marks: Vec.filled(w / 64 + 1, 0), dist: [], near: [], edges: [] }
+}
+
+@inline(always)
+priv fn pack(c0: u8, c1: u8, c2: u8) -> u32 { c0.to_u32() | c1.to_u32() << 8 | c2.to_u32() << 16 }
+
+/// Mix pixel `p` towards `v` by `k / 256`, all planes at once.
+@inline(always) @overflow(wrap)
+priv fn mix(p: u32, v: u32, k: u32) -> u32 {
+    let even = ((p & 0xFF00FF) * (256 - k) + (v & 0xFF00FF) * k + 0x800080) >> 8 & 0xFF00FF
+    let odd = ((p >> 8 & 0xFF) * (256 - k) + (v >> 8 & 0xFF) * k + 128) & 0xFF00
+    even | odd
+}
+
+/// Paint a run of constant coverage `cov` (0..=1).
+@inline @overflow(wrap)
+priv fn Strip.run(mut s: Strip, row: u64, a: u64, b: u64, c: Cmd, cov: f32) {
+    if a < b { s.blend(row, a, b, pack(c.c0, c.c1, c.c2), (cov * c.a.to_f32() + 0.5).to_u32()) }
+}
+
+/// Paint the run `[a, b)`, which is not empty, with packed colour `c`, `k` parts in 256 opaque.
+@inline @overflow(wrap)
+priv fn Strip.blend(mut s: Strip, row: u64, a: u64, b: u64, c: u32, k: u32) {
+    if k == 0 { return }
+    let i = (row * s.w + a) * 4
+    let end = (row * s.w + b) * 4
+    if k < 256 {
+        while i < end {
+            let old = std.bytes.load_u32_le(s.px, i)
+            std.bytes.store_u32_le_slice(mut s.px, i, mix(old, c, k))
+            i += 4
+        }
+        return
+    }
+    if end - i < 16 {
+        while i < end {
+            std.bytes.store_u32_le_slice(mut s.px, i, c)
+            i += 4
+        }
+        return
+    }
+    let four = std.simd.u32x4.splat(c)
+    while i + 16 <= end {
+        std.simd.u32x4.store(four, mut s.px, i)
+        i += 16
+    }
+    std.simd.u32x4.store(four, mut s.px, end - 16)
+}
+
+/// A command's pixels inside the strip: columns `[x0, x1)`, strip rows `[r0, r1)`.
+@derive(Copy)
+struct Span { x0: u64, x1: u64, r0: u64, r1: u64, top: i32 }
+
+/// Paint `bg` then `cmds` over columns `[x0, x1)` of the strip whose first row is `top`.
+pub fn Strip.paint(mut s: Strip, top: i32, x0: u64, x1: u64, bg: Cmd, cmds: Vec<Cmd>, lines: Outlines, assets: Assets) {
+    let i: u64 = 0
+    // A surface that comes first is mixed with the background as it is painted.
+    if cmds.len() > 0 && cmds[0].kind is .Tri {
+        while i < cmds.len() && cmds[i].kind is .Tri && cmds[i].id == cmds[0].id { i += 1 }
+    }
+    let ground = pack(bg.c0, bg.c1, bg.c2)
+    if !s.solid.is_empty() {
+        for m in x0 / 16..x1 / 16 { s.solid[m] = ground }
+        for k in i..cmds.len() {
+            if s.span(cmds[k], top, x0, x1) is .Some(v) { for m in v.x0 / 16..(v.x1 + 15) / 16 { s.solid[m] = PAINTED } }
+        }
+    }
+    if i > 0 {
+        s.tris(cmds[0..i], top, x0, x1, .Some(ground))
+    } else {
+        for r in 0..s.rows { s.lay(r, x0, x1, ground) }
+    }
+    while i < cmds.len() {
+        let c = cmds[i]
+        let first = i
+        i += 1
+        if c.kind is .Tri {
+            // A triangle group paints as one surface.
+            while i < cmds.len() && cmds[i].kind is .Tri && cmds[i].id == c.id { i += 1 }
+            s.tris(cmds[first..i], top, x0, x1, .None)
+            continue
+        }
+        let .Some(v) = s.span(c, top, x0, x1) else { continue }
+        match c.kind {
+            .Fill => s.box_fill(c, v)
+            .Ring | .Arc | .Line => s.shape(c, v)
+            .Glyph => s.glyph(c, v, lines.of(c.face, c.id))
+            .GlyphRing => s.glyph_ring(c, v, lines.of(c.face, c.id))
+            .Image => s.picture(c, v, assets.images[c.id.to_u64()])
+            .Tri => {}
+        }
+    }
+}
+
+@inline
+priv fn Strip.span(s: Strip, c: Cmd, top: i32, x0: u64, x1: u64) -> Option<Span> {
+    let a = std.num.max(c.x0, x0.to_i32())
+    let b = std.num.min(c.x1, x1.to_i32())
+    let r0 = std.num.max(c.y0 - top, 0)
+    let r1 = std.num.min(c.y1 - top, s.rows.to_i32())
+    if a >= b || r0 >= r1 { return .None }
+    .Some(Span { x0: a.to_u64(), x1: b.to_u64(), r0: r0.to_u64(), r1: r1.to_u64(), top })
+}
+
+@inline(always)
+priv fn px(v: i32) -> f32 { v.to_f32() / 64.0 }
+
+/// Column of `v` clamped to the span.
+@inline
+priv fn Span.col(v: Span, x: f32) -> u64 { std.num.clamp(x, v.x0.to_f32(), v.x1.to_f32()).to_u64() }
+
+/// Rounded box, by signed distance: solid middle in one run, edges per pixel.
+@overflow(wrap)
+priv fn Strip.box_fill(mut s: Strip, c: Cmd, v: Span) {
+    let hx = px(c.p[2]) / 2.0
+    let hy = px(c.p[3]) / 2.0
+    let cx = px(c.p[0]) + hx
+    let cy = px(c.p[1]) + hy
+    let r = px(c.p[4])
+    // Boxes thinner than a pixel cover less than the distance alone says.
+    let thin = std.num.min(1.0, 2.0 * hx) * std.num.min(1.0, 2.0 * hy)
+    for row in v.r0..v.r1 {
+        let ay = ((v.top + row.to_i32()).to_f32() + 0.5 - cy).abs()
+        if ay >= hy + 0.5 { continue }
+        let dy = ay - (hy - r)
+        let outer: f32 = if dy <= 0.0 { hx + 0.5 } else { hx - r + ((r + 0.5) * (r + 0.5) - dy * dy).max(0.0).sqrt() }
+        let inner: f32 = if ay > hy - 0.5 {
+            -1.0
+        } else if dy <= 0.0 {
+            hx - 0.5
+        } else if r > 0.5 && dy <= r - 0.5 {
+            hx - r + ((r - 0.5) * (r - 0.5) - dy * dy).sqrt()
+        } else {
+            -1.0
+        }
+        let a = v.col((cx - outer).floor())
+        let b = v.col((cx + outer).ceil())
+        let sa = b
+        let sb = b
+        if inner >= 0.0 && thin == 1.0 {
+            sa = v.col((cx - inner - 0.5).ceil())
+            sb = std.num.max(v.col((cx + inner - 0.5).floor() + 1.0), sa)
+        } else if ay > hy - 0.5 && r < hx {
+            // Partial top or bottom row: constant between the corners.
+            sa = v.col((cx - hx + r + 1.0).ceil())
+            sb = std.num.max(v.col((cx + hx - r - 1.0).floor()), sa)
+        }
+        for x in a..std.num.min(sa, b) {
+            let d = rrect(x.to_f32() + 0.5 - cx, ay, hx, hy, r)
+            s.run(row, x, x + 1, c, std.num.clamp(0.5 - d, 0.0, 1.0) * thin)
+        }
+        if sa < sb { s.run(row, sa, sb, c, std.num.clamp(0.5 - (ay - hy), 0.0, 1.0) * thin) }
+        for x in sb..b {
+            let d = rrect(x.to_f32() + 0.5 - cx, ay, hx, hy, r)
+            s.run(row, x, x + 1, c, std.num.clamp(0.5 - d, 0.0, 1.0) * thin)
+        }
+    }
+}
+
+/// Signed distance to a rounded box centred on the origin.
+@inline
+priv fn rrect(x: f32, y: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = x.abs() - (hx - r)
+    let qy = y.abs() - (hy - r)
+    let ox = qx.max(0.0)
+    let oy = qy.max(0.0)
+    (ox * ox + oy * oy).sqrt() + std.num.min(std.num.max(qx, qy), 0.0) - r
+}
+
+/// Box borders, arcs and lines: coverage from distance, pixel by pixel.
+priv fn Strip.shape(mut s: Strip, c: Cmd, v: Span) {
+    for row in v.r0..v.r1 {
+        let y = (v.top + row.to_i32()).to_f32() + 0.5
+        let a = v.x0
+        // The hole of a border is most of its area; step over it.
+        let (ha, hb) = if c.kind is .Ring { hole(c, v, y) } else { (v.x1, v.x1) }
+        while a < v.x1 {
+            if a == ha { a = hb }
+            if a >= v.x1 { break }
+            s.run(row, a, a + 1, c, shape_cov(c, a.to_f32() + 0.5, y))
+            a += 1
+        }
+    }
+}
+
+/// Columns of row `y` that lie wholly inside a border's hole.
+priv fn hole(c: Cmd, v: Span, y: f32) -> (u64, u64) {
+    let lw = px(c.p[5])
+    let x0 = px(c.p[0])
+    let y0 = px(c.p[1])
+    let inset = lw + std.num.max(px(c.p[4]) - lw, 0.0) * 0.3 + 1.0 // clears the rounded corner's diagonal
+    if y < y0 + inset || y > y0 + px(c.p[3]) - inset { return (v.x1, v.x1) }
+    let a = v.col((x0 + inset).ceil())
+    let b = v.col((x0 + px(c.p[2]) - inset).floor())
+    if a < b { (a, b) } else { (v.x1, v.x1) }
+}
+
+priv fn shape_cov(c: Cmd, x: f32, y: f32) -> f32 {
+    match c.kind {
+        .Ring => {
+            let lw = px(c.p[5])
+            let hx = (px(c.p[2]) - lw) / 2.0
+            let hy = (px(c.p[3]) - lw) / 2.0
+            let r = std.num.max(px(c.p[4]) - lw / 2.0, 0.0)
+            let ox = x - px(c.p[0]) - lw / 2.0 - hx
+            let oy = y - px(c.p[1]) - lw / 2.0 - hy
+            let cov = band_cov(rrect(ox, oy, hx, hy, r), lw)
+            if c.p[6] > 0 && cov > 0.0 { cov * dash_cov(along(ox, oy, hx, hy, r), px(c.p[6]), px(c.p[7])) } else { cov }
+        }
+        .Arc => {
+            let dx = x - px(c.p[0])
+            let dy = y - px(c.p[1])
+            let len = (dx * dx + dy * dy).sqrt()
+            let cov = band_cov(len - px(c.p[2]), px(c.p[3]))
+            let span = px(c.p[5] - c.p[4])
+            if cov == 0.0 || span >= 360.0 { return cov }
+            // Pixels past each butt end, measured along the arc.
+            let deg = dx.atan2(-dy) * 57.29577951 - px(c.p[4])
+            deg -= (deg / 360.0).floor() * 360.0
+            let half = (360.0 - span) / 2.0
+            let past: f32 = if deg <= span { -std.num.min(deg, span - deg) } else { std.num.min(deg - span, 360.0 - deg) }
+            if half < 0.0 { cov } else { cov * std.num.clamp(0.5 - past / 57.29577951 * len, 0.0, 1.0) }
+        }
+        _ => {
+            let ax = px(c.p[0])
+            let ay = px(c.p[1])
+            let bx = px(c.p[2]) - ax
+            let by = px(c.p[3]) - ay
+            let len = (bx * bx + by * by).sqrt()
+            let t = ((x - ax) * bx + (y - ay) * by) / len
+            let d = ((x - ax) * by - (y - ay) * bx) / len
+            band_cov(d, px(c.p[4])) * std.num.clamp(t + 0.5, 0.0, 1.0) * std.num.clamp(len - t + 0.5, 0.0, 1.0)
+        }
+    }
+}
+
+/// Coverage of a stroke `lw` wide at distance `d` from its centre line.
+@inline
+priv fn band_cov(d: f32, lw: f32) -> f32 { std.num.clamp(lw / 2.0 + 0.5 - d.abs(), 0.0, 1.0) * std.num.min(lw, 1.0) }
+
+/// Distance travelled clockwise from the top-left end of the top edge to the point nearest (x, y).
+priv fn along(x: f32, y: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let w = 2.0 * (hx - r)
+    let h = 2.0 * (hy - r)
+    let q = 1.57079633 * r
+    let ix = hx - r
+    let iy = hy - r
+    if x > ix && y < -iy { return w + r * (x - ix).atan2(-y - iy) }
+    if x > ix && y > iy { return w + q + h + r * (y - iy).atan2(x - ix) }
+    if x < -ix && y > iy { return 2.0 * w + 2.0 * q + h + r * (-x - ix).atan2(y - iy) }
+    if x < -ix && y < -iy { return 2.0 * w + 3.0 * q + 2.0 * h + r * (-y - iy).atan2(-x - ix) }
+    let dx = hx - x.abs()
+    let dy = hy - y.abs()
+    if dy <= dx {
+        if y < 0.0 { x + ix } else { w + 2.0 * q + h + ix - x }
+    } else if x > 0.0 {
+        w + q + y + iy
+    } else {
+        2.0 * w + 3.0 * q + h + iy - y
+    }
+}
+
+priv fn dash_cov(t: f32, on: f32, off: f32) -> f32 {
+    let p = on + off
+    let m = t - (t / p).floor() * p
+    let past = if m <= on { -std.num.min(m, on - m) } else { std.num.min(m - on, p - m) }
+    std.num.clamp(0.5 - past, 0.0, 1.0)
+}
+
+// ---------- signed-area cells ----------
+
+/// An outline edge going down from (`x0`, `y0`) to `y1`, in strip rows and columns of its span, and
+/// what crossing it from left to right adds.
+@derive(Copy)
+struct Edge { x0: f32, y0: f32, y1: f32, slope: f32, k: simd<f32, 4> }
+
+/// Queue the edge from a to b, weighing `k`, if it reaches rows `r0..r1`.
+@inline
+priv fn Strip.edge(mut s: Strip, ax: f32, ay: f32, bx: f32, by: f32, k: simd<f32, 4>, v: Span) {
+    if ay == by || ay.min(by) >= v.r1.to_f32() || ay.max(by) <= v.r0.to_f32() { return }
+    let slope = (bx - ax) / (by - ay)
+    s.edges.push(if ay < by { Edge { x0: ax, y0: ay, y1: by, slope, k } } else { Edge { x0: bx, y0: by, y1: ay, slope, k: std.simd.f32x4.splat(0.0) - k } })
+}
+
+/// Add the area one edge covers in a row, `d` rows tall and running from `xa` to `xb`. Cells left of
+/// the span count towards its first column.
+@inline(always) @overflow(wrap)
+priv fn cross(mut acc: [f32], mut marks: [u64], xa: f32, xb: f32, d: f32, k: simd<f32, 4>, n: i32) {
+    let l = xa.min(xb)
+    let r = xa.max(xb)
+    let li = l.floor().to_i32()
+    if li >= n { return }
+    let ri = r.ceil().to_i32()
+    let kd = k * std.simd.f32x4.splat(d)
+    if ri <= li + 1 {
+        let right = kd * std.simd.f32x4.splat((l + r) * 0.5 - li.to_f32())
+        cell(mut acc, mut marks, li, kd - right, n)
+        cell(mut acc, mut marks, li + 1, right, n)
+        return
+    }
+    // Area right of the edge: triangles in the first and last crossed columns, and between them one
+    // more `inv` per column.
+    let inv = 1.0 / (r - l)
+    let a = li.to_f32() + 1.0 - l
+    let z = r - ri.to_f32() + 1.0
+    let first = 0.5 * inv * a * a
+    let last = 0.5 * inv * z * z
+    cell(mut acc, mut marks, li, kd * std.simd.f32x4.splat(first), n)
+    if ri == li + 2 {
+        cell(mut acc, mut marks, li + 1, kd * std.simd.f32x4.splat(1.0 - first - last), n)
+    } else {
+        cell(mut acc, mut marks, li + 1, kd * std.simd.f32x4.splat(inv * (a + 0.5) - first), n)
+        let step = kd * std.simd.f32x4.splat(inv)
+        for i in li + 2..ri - 1 { cell(mut acc, mut marks, i, step, n) }
+        cell(mut acc, mut marks, ri - 1, kd * std.simd.f32x4.splat(inv * (z + 0.5) - last), n)
+    }
+    cell(mut acc, mut marks, ri, kd * std.simd.f32x4.splat(last), n)
+}
+
+@inline(always) @overflow(wrap)
+priv fn cell(mut acc: [f32], mut marks: [u64], i: i32, v: simd<f32, 4>, n: i32) {
+    if i >= n { return }
+    let j = (if i < 0 { 0 } else { i }).to_u64()
+    std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(acc, j * 4) + v, mut acc, j * 4)
+    if j >> 6 < marks.len { marks[j >> 6] = marks[j >> 6] | (1u64 << (j & 63)) }
+}
+
+/// Add what each edge covers in one row to the cells.
+@inline @overflow(wrap)
+priv fn cross_row(mut acc: [f32], mut marks: [u64], edges: Vec<Edge>, row: u64, n: i32) {
+    let y = row.to_f32()
+    for e in edges {
+        if e.y0 >= y + 1.0 || e.y1 <= y { continue }
+        let ya = e.y0.max(y)
+        let yb = e.y1.min(y + 1.0)
+        cross(mut acc, mut marks, e.x0 + (ya - e.y0) * e.slope, e.x0 + (yb - e.y0) * e.slope, yb - ya, e.k, n)
+    }
+}
+
+/// Paint what the queued edges enclose, `a` parts in 256 opaque, and empty the queue.
+@overflow(wrap)
+priv fn Strip.sweep(mut s: Strip, v: Span, a: u32) {
+    let n = (v.x1 - v.x0).to_i32()
+    let edges = std.mem.take(mut s.edges)
+    for row in v.r0..v.r1 {
+        cross_row(mut s.acc, mut s.marks, edges, row, n)
+        let sum = std.simd.f32x4.splat(0.0)
+        let from: u64 = 0
+        for wi in 0..(v.x1 - v.x0 + 63) / 64 {
+            let bits = s.marks[wi]
+            s.marks[wi] = 0
+            while bits != 0 {
+                let j = wi * 64 + bits.trailing_zeros()
+                bits = bits & (bits - 1)
+                if j > from { s.surface(row, v.x0 + from, v.x0 + j, sum, a) }
+                sum = sum + std.simd.f32x4.load_slice(s.acc, j * 4)
+                std.simd.f32x4.store_slice(std.simd.f32x4.splat(0.0), mut s.acc, j * 4)
+                from = j
+            }
+        }
+        if v.x0 + from < v.x1 { s.surface(row, v.x0 + from, v.x1, sum, a) }
+    }
+    edges.clear()
+    s.edges = move edges
+}
+
+@inline @overflow(wrap)
+priv fn Strip.surface(mut s: Strip, row: u64, a: u64, b: u64, sum: simd<f32, 4>, alpha: u32) {
+    let q = sum.to_array()
+    let cov = q[3].abs()
+    if cov < 0.002 { return }
+    let inv = 1.0 / q[3]
+    let c = (q[0] * inv + 0.5).to_u32() | (q[1] * inv + 0.5).to_u32() << 8 | (q[2] * inv + 0.5).to_u32() << 16
+    let k = (cov.min(1.0) * alpha.to_f32() + 0.5).to_u32()
+    s.blend(row, a, b, c, k)
+}
+
+/// Paint a row of background, except in solid blocks.
+@inline @overflow(wrap)
+priv fn Strip.lay(mut s: Strip, row: u64, a: u64, b: u64, c: u32) {
+    if s.solid.is_empty() {
+        s.blend(row, a, b, c, 256)
+        return
+    }
+    for m in a / 16..b / 16 {
+        if s.solid[m] == PAINTED { s.blend(row, m * 16, m * 16 + 16, c, 256) }
+    }
+}
+
+@inline
+priv fn weight(c: Cmd) -> simd<f32, 4> { std.simd.f32x4.from_array([c.c0.to_f32(), c.c1.to_f32(), c.c2.to_f32(), 1.0]) }
+
+priv fn Strip.glyph(mut s: Strip, c: Cmd, v: Span, segs: [[f32; 4]]) {
+    let k = px(c.p[2])
+    let ox = px(c.p[0]) - v.x0.to_f32()
+    let oy = px(c.p[1]) - v.top.to_f32()
+    let w = weight(c)
+    for e in segs { s.edge(e[0] * k + ox, e[1] * k + oy, e[2] * k + ox, e[3] * k + oy, w, v) }
+    s.sweep(v, c.a)
+}
+
+/// Text outline with round joins: distance to the nearest outline segment.
+@overflow(wrap)
+priv fn Strip.glyph_ring(mut s: Strip, c: Cmd, v: Span, segs: [[f32; 4]]) {
+    if s.dist.is_empty() { s.dist = Vec.filled((s.w + 8) * s.rows, 0.0) }
+    let k = px(c.p[2])
+    let ox = px(c.p[0])
+    let oy = px(c.p[1]) - v.top.to_f32()
+    let hw = px(c.p[3]) / 2.0
+    let far = (hw + 1.0) * (hw + 1.0)
+    for row in v.r0..v.r1 {
+        for x in v.x0..v.x1 { s.dist[row * (s.w + 8) + x] = far }
+    }
+    let reach = hw + 1.0
+    for e in segs {
+        let ax = e[0] * k + ox
+        let ay = e[1] * k + oy
+        let bx = e[2] * k + ox - ax
+        let by = e[3] * k + oy - ay
+        let r0 = std.num.max(std.num.min(ay, ay + by) - reach, v.r0.to_f32()).to_u64()
+        let r1 = std.num.clamp((std.num.max(ay, ay + by) + reach).ceil(), 0.0, v.r1.to_f32()).to_u64()
+        let c0 = v.col(std.num.min(ax, ax + bx) - reach)
+        let c1 = v.col((std.num.max(ax, ax + bx) + reach).ceil())
+        let inv = 1.0 / (bx * bx + by * by)
+        for row in r0..r1 {
+            let qy = row.to_f32() + 0.5 - ay
+            let x = c0
+            // Eight columns at a time; `dist` rows have eight spare cells for it.
+            while x < c1 {
+                let qx = std.simd.f32x8.splat(x.to_f32() + 0.5 - ax) + std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+                let t = std.simd.f32x8.clamp((qx * std.simd.f32x8.splat(bx) + std.simd.f32x8.splat(qy * by)) * std.simd.f32x8.splat(inv), 0.0, 1.0)
+                let dx = qx - t * std.simd.f32x8.splat(bx)
+                let dy = std.simd.f32x8.splat(qy) - t * std.simd.f32x8.splat(by)
+                let o = row * (s.w + 8) + x
+                let old = std.simd.f32x8.load_slice(s.dist, o)
+                std.simd.f32x8.store_slice(std.simd.f32x8.min(old, dx * dx + dy * dy), mut s.dist, o)
+                x += 8
+            }
+        }
+    }
+    for row in v.r0..v.r1 {
+        for x in v.x0..v.x1 {
+            let d = s.dist[row * (s.w + 8) + x]
+            if d < far { s.run(row, x, x + 1, c, std.num.clamp(hw + 0.5 - d.sqrt(), 0.0, 1.0)) }
+        }
+    }
+}
+
+/// A directed triangle edge in 1/64 pixel and its weight.
+@derive(Copy)
+struct Side { at: [i32; 4], k: simd<f32, 4> }
+
+/// Triangles that tile a surface: coverage and coverage-weighted colour accumulate together, so a
+/// shared edge blends its two faces and never the background.
+@overflow(wrap)
+priv fn Strip.tris(mut s: Strip, cmds: [Cmd], top: i32, x0: u64, x1: u64, under: Option<u32>) {
+    let box_ = cmds[0]
+    let end = top + s.rows.to_i32()
+    let near = std.mem.take(mut s.near) // the triangles that reach these rows
+    near.clear()
+    let lo = end
+    let hi = top
+    let left = x1.to_i32()
+    let right = x0.to_i32()
+    for i in 0..cmds.len() {
+        if cmds[i].y1 <= top || cmds[i].y0 >= end { continue }
+        near.push(i)
+        lo = std.num.min(lo, cmds[i].y0)
+        hi = std.num.max(hi, cmds[i].y1)
+        left = std.num.min(left, cmds[i].x0)
+        right = std.num.max(right, cmds[i].x1)
+    }
+    left = std.num.max(left, x0.to_i32())
+    right = std.num.min(right, x1.to_i32())
+    if under is .Some(_) {
+        // The background is this surface's to paint, everywhere.
+        lo = top
+        hi = end
+        left = x0.to_i32()
+        right = x1.to_i32()
+    }
+    if left >= right || lo >= hi {
+        s.near = move near
+        return
+    }
+    let v = Span { x0: left.to_u64(), x1: right.to_u64(), r0: std.num.max(lo - top, 0).to_u64(), r1: std.num.min(hi - top, s.rows.to_i32()).to_u64(), top }
+    // An edge between two triangles is walked once, with the step from one colour to the other.
+    let sides: Vec<Side> = Vec.with_capacity(near.len() * 3)
+    for i in near {
+        let c = cmds[i]
+        // Closed shapes left of the span add up to nothing.
+        if c.x0 >= right || c.x1 <= left { continue }
+        let p = c.p
+        let k = weight(c)
+        if under is .Some(bg) {
+            // `cov` 256ths of the way from the background to the colour.
+            k = (k - std.simd.f32x4.from_array([(bg & 255).to_f32(), (bg >> 8 & 255).to_f32(), (bg >> 16).to_f32(), 1.0])) * std.simd.f32x4.splat(c.a.to_f32() / 256.0)
+        }
+        // Either winding adds positive coverage.
+        let turn = (p[2] - p[0]).to_i64() * (p[5] - p[1]).to_i64() - (p[3] - p[1]).to_i64() * (p[4] - p[0]).to_i64()
+        let i1: u64 = if turn > 0 { 4 } else { 2 }
+        let i2 = 6 - i1
+        for e in [[p[0], p[1], p[i1], p[i1 + 1]], [p[i1], p[i1 + 1], p[i2], p[i2 + 1]], [p[i2], p[i2 + 1], p[0], p[1]]] {
+            if std.num.min(e[1], e[3]) >= end * 64 || std.num.max(e[1], e[3]) <= top * 64 { continue }
+            let twin: u64 = 0
+            while twin < sides.len() && !(sides[twin].at[0] == e[2] && sides[twin].at[1] == e[3] && sides[twin].at[2] == e[0] && sides[twin].at[3] == e[1]) { twin += 1 }
+            if twin < sides.len() {
+                sides[twin].k = sides[twin].k - k
+            } else {
+                sides.push(Side { at: e, k })
+            }
+        }
+    }
+    let ox = left.to_f32()
+    let oy = top.to_f32()
+    for e in sides { s.edge(px(e.at[0]) - ox, px(e.at[1]) - oy, px(e.at[2]) - ox, px(e.at[3]) - oy, e.k, v) }
+    s.near = move near
+    if under is .Some(_) && !s.solid.is_empty() {
+        for i in 0..s.edges.len() {
+            let e = s.edges[i]
+            let xa = e.x0 + (e.y0.max(0.0) - e.y0) * e.slope
+            let xb = e.x0 + (e.y1.min(16.0) - e.y0) * e.slope
+            // The cells the edge writes, and a little more for rounding.
+            let to = xa.max(xb) + 1.01
+            if to < 0.0 { continue }
+            let a = v.x0 + (xa.min(xb) - 0.01).max(0.0).to_u64()
+            let b = std.num.min(v.x0 + to.to_u64() + 1, v.x1)
+            if a < b { for m in a / 16..(b + 15) / 16 { s.solid[m] = PAINTED } }
+        }
+    }
+    if under is .Some(bg) { s.sweep_ground(v, bg) } else { s.sweep(v, box_.a) }
+}
+
+/// `Strip.sweep` for a bottom layer: edges carry the difference to the background, so that a pixel is
+/// the background plus the cells up to it, whatever shapes meet there.
+@overflow(wrap)
+priv fn Strip.sweep_ground(mut s: Strip, v: Span, bg: u32) {
+    let start = std.simd.f32x4.from_array([(bg & 255).to_f32() + 0.5, (bg >> 8 & 255).to_f32() + 0.5, (bg >> 16).to_f32() + 0.5, 0.0])
+    let edges = std.mem.take(mut s.edges)
+    let unmarked: Vec<u64> = [] // every cell is visited
+    for row in v.r0..v.r1 {
+        cross_row(mut s.acc, mut unmarked, edges, row, (v.x1 - v.x0).to_i32())
+        ground_row(mut s.acc, mut s.px, mut s.solid, row * s.w, v.x0, v.x1, row + 1 == v.r1, start)
+    }
+    edges.clear()
+    s.edges = move edges
+}
+
+/// One row of `Strip.sweep_ground`, whose pixels start at pixel `row` of `px`. The last one also notes
+/// the colours of solid blocks.
+@overflow(wrap)
+priv fn ground_row(mut acc: [f32], mut px: [u8], mut solid: [u32], row: u64, x0: u64, x1: u64, last: bool, start: simd<f32, 4>) {
+    // Edges left of the span all count in its first column, even if that block is solid.
+    let sum = start + std.simd.f32x4.load_slice(acc, 0)
+    std.simd.f32x4.store_slice(std.simd.f32x4.splat(0.0), mut acc, 0)
+    let x = x0
+    while x < x1 {
+        let i = x - x0
+        if x >> 4 < solid.len && solid[x >> 4] != PAINTED {
+            if last { solid[x >> 4] = color_of(sum) }
+            x += 16
+        } else if x1 - x >= 16 {
+            sum = ramp(mut acc, i * 4, mut px, (row + x) * 4, sum)
+            x += 16
+        } else {
+            sum = sum + std.simd.f32x4.load_slice(acc, i * 4)
+            std.simd.f32x4.store_slice(std.simd.f32x4.splat(0.0), mut acc, i * 4)
+            std.bytes.store_u32_le_slice(mut px, (row + x) * 4, color_of(sum))
+            x += 1
+        }
+    }
+}
+
+/// A sum of cells as a packed colour.
+@inline
+priv fn color_of(sum: simd<f32, 4>) -> u32 {
+    let q = sum.to_array()
+    pack(q[0].to_u8(), q[1].to_u8(), q[2].to_u8())
+}
+
+/// Sixteen pixels of running sums, from the cells at `at` to the pixels at `to`; clears the cells.
+@inline @overflow(wrap)
+priv fn ramp(mut acc: [f32], at: u64, mut px: [u8], to: u64, sum: simd<f32, 4>) -> simd<f32, 4> {
+    // One check here spares one per access.
+    if at > acc.len || acc.len - at < 64 || to > px.len || px.len - to < 64 { return sum }
+    let zero = std.simd.f32x4.splat(0.0)
+    let d = sum
+    for i in 0..4 {
+        let o = at + i * 16
+        // Pairs first, so that only one addition per four pixels waits for the last four.
+        let one = std.simd.f32x4.load_slice(acc, o)
+        let two = one + std.simd.f32x4.load_slice(acc, o + 4)
+        let l = std.simd.f32x4.load_slice(acc, o + 8)
+        let four = two + (l + std.simd.f32x4.load_slice(acc, o + 12))
+        let a = d + one
+        let b = d + two
+        let c = d + (two + l)
+        d = d + four
+        for k in 0..4 { std.simd.f32x4.store_slice(zero, mut acc, o + k * 4) }
+        std.simd.u8x16.store_slice(bytes(a, b, c, d), mut px, to + i * 16)
+    }
+    d
+}
+
+/// Four pixels of four lanes each, truncated to bytes.
+@inline(always) @overflow(wrap)
+priv fn bytes(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>) -> simd<u8, 16> {
+    let (a, b, c, d) = (std.simd.f32x4.to_u32(a).to_array(), std.simd.f32x4.to_u32(b).to_array(), std.simd.f32x4.to_u32(c).to_array(), std.simd.f32x4.to_u32(d).to_array())
+    std.simd.u8x16.from_array([a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(), b[0].to_u8(), b[1].to_u8(), b[2].to_u8(), b[3].to_u8(), c[0].to_u8(), c[1].to_u8(), c[2].to_u8(), c[3].to_u8(), d[0].to_u8(), d[1].to_u8(), d[2].to_u8(), d[3].to_u8()])
+}
+
+/// Bilinear image sampling, like Chrome's default smoothing.
+/// ponytail: no mip levels, so shrinking below half size can shimmer; pre-scale such assets.
+priv fn Strip.picture(mut s: Strip, c: Cmd, v: Span, p: Picture) {
+    let sx = p.w.to_f32() / px(c.p[2])
+    let sy = p.h.to_f32() / px(c.p[3])
+    let mx = p.w - 1
+    let my = p.h - 1
+    for row in v.r0..v.r1 {
+        let y = (v.top + row.to_i32()).to_f32() + 0.5 - px(c.p[1])
+        if y < 0.0 || y >= px(c.p[3]) { continue }
+        let fy = std.num.clamp(y * sy - 0.5, 0.0, my.to_f32())
+        let y0 = fy.to_u64()
+        let y1 = std.num.min(y0 + 1, my)
+        let ty = fy - y0.to_f32()
+        for x in v.x0..v.x1 {
+            let xx = x.to_f32() + 0.5 - px(c.p[0])
+            if xx < 0.0 || xx >= px(c.p[2]) { continue }
+            let fx = std.num.clamp(xx * sx - 0.5, 0.0, mx.to_f32())
+            let a0 = fx.to_u64()
+            let a1 = std.num.min(a0 + 1, mx)
+            let at = [y0 * p.w + a0, y0 * p.w + a1, y1 * p.w + a0, y1 * p.w + a1]
+            let t = [fx - a0.to_f32(), ty]
+            let f = Cmd { c0: tap(p.c0, at, t), c1: tap(p.c1, at, t), c2: tap(p.c2, at, t), ..c }
+            s.run(row, x, x + 1, f, tap(p.a, at, t).to_f32() / 255.0)
+        }
+    }
+}
+
+@inline
+priv fn tap(p: Vec<u8>, at: [u64; 4], t: [f32; 2]) -> u8 {
+    let a = p[at[0]].to_f32() * (1.0 - t[0]) + p[at[1]].to_f32() * t[0]
+    let b = p[at[2]].to_f32() * (1.0 - t[0]) + p[at[3]].to_f32() * t[0]
+    (a * (1.0 - t[1]) + b * t[1] + 0.5).to_u8()
+}

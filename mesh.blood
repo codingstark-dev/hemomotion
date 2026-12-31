@@ -1,0 +1,128 @@
+/// Flat-shaded 3D for convex solids: enough for a spinning gem, not a three.js replacement.
+/// Back faces are culled and the rest tile the silhouette, so there is no depth buffer.
+namespace hemomotion
+
+/// Triangles wound counter-clockwise seen from outside.
+pub struct Mesh { pub points: Vec<math.DVec3>, pub faces: Vec<[u64; 3]> }
+
+/// An icosahedron with every edge halved, pushed out to `radius`: three.js
+/// `IcosahedronGeometry(radius, 1)`, 80 faces.
+pub fn icosphere(radius: f64) -> Mesh {
+    let t = (1.0 + (5.0f64).sqrt()) / 2.0
+    let base: Vec<math.DVec3> = []
+    let corners: [(f64, f64, f64); 12] = [(-1.0, t, 0.0), (1.0, t, 0.0), (-1.0, -t, 0.0), (1.0, -t, 0.0), (0.0, -1.0, t), (0.0, 1.0, t), (0.0, -1.0, -t), (0.0, 1.0, -t), (t, 0.0, -1.0), (t, 0.0, 1.0), (-t, 0.0, -1.0), (-t, 0.0, 1.0)]
+    for p in corners {
+        base.push(math.DVec3.new(p.0, p.1, p.2))
+    }
+    let tris: [[u64; 3]; 20] = [
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ]
+    let m = Mesh { points: [], faces: [] }
+    for f in tris {
+        let a = base[f[0]]
+        let b = base[f[1]]
+        let c = base[f[2]]
+        let o = m.points.len()
+        for p in [a, b, c, a.add(b), b.add(c), c.add(a)] { m.points.push(p.normalize_or_zero().scale(radius)) }
+        m.faces.push([o, o + 3, o + 5])
+        m.faces.push([o + 3, o + 1, o + 4])
+        m.faces.push([o + 5, o + 4, o + 2])
+        m.faces.push([o + 3, o + 4, o + 5])
+    }
+    m
+}
+
+/// Rotate by Euler angles in three.js "XYZ" order (Z first, X last).
+pub fn rotate(v: math.DVec3, rx: f64, ry: f64, rz: f64) -> math.DVec3 {
+    let x1 = v.x * rz.cos() - v.y * rz.sin()
+    let y1 = v.x * rz.sin() + v.y * rz.cos()
+    let x2 = x1 * ry.cos() + v.z * ry.sin()
+    let z2 = v.z * ry.cos() - x1 * ry.sin()
+    math.DVec3.new(x2, y1 * rx.cos() - z2 * rx.sin(), y1 * rx.sin() + z2 * rx.cos())
+}
+
+/// Pose, view and light. Colours are linear RGB; the light model is three.js
+/// `MeshStandardMaterial` at roughness 1, metalness 0.
+@derive(Copy)
+pub struct View {
+    pub rx: f64 = 0.0
+    pub ry: f64 = 0.0
+    pub rz: f64 = 0.0
+    pub scale: f64 = 1.0
+    pub eye: math.DVec3
+    pub target: math.DVec3 = math.DVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Vertical field of view, degrees.
+    pub fov: f64 = 50.0
+    pub sky: [f64; 3] = [1.0, 1.0, 1.0]
+    pub ground: [f64; 3] = [0.0, 0.0, 0.0]
+    pub sun: [f64; 3] = [1.0, 1.0, 1.0]
+    pub sun_at: math.DVec3
+}
+
+priv fn pow(x: f64, y: f64) -> f64 { (y * x.ln()).exp() }
+
+/// An sRGB hex colour as linear RGB times `k`.
+pub fn linear(hex: u32, k: f64 = 1.0) -> [f64; 3] {
+    let c = rgb(hex)
+    let out: [f64; 3] = [c.r.to_f64(), c.g.to_f64(), c.b.to_f64()]
+    for i in 0..3 {
+        let v = out[i] / 255.0
+        out[i] = k * (if v <= 0.04045 { v / 12.92 } else { pow((v + 0.055) / 1.055, 2.4) })
+    }
+    out
+}
+
+priv fn srgb8(v: f64) -> u32 {
+    let c = std.num.clamp(v, 0.0, 1.0)
+    (255.0 * (if c <= 0.0031308 { c * 12.92 } else { 1.055 * pow(c, 1.0 / 2.4) - 0.055 })).round().to_u32()
+}
+
+/// Draw a convex `mesh` into the square viewport at (x, y).
+pub fn Ctx.mesh(mut c: Ctx, mesh: Mesh, color: u32, v: View, x: f64, y: f64, size: f64) {
+    if v.scale <= 0.0 { return }
+    let fwd = v.target.sub(v.eye).normalize_or_zero()
+    let right = fwd.cross(math.DVec3.new(0.0, 1.0, 0.0)).normalize_or_zero()
+    let up = right.cross(fwd)
+    let focal = size / 2.0 / (v.fov * 3.141592653589793 / 360.0).tan()
+    let world: Vec<math.DVec3> = Vec.with_capacity(mesh.points.len())
+    let screen: Vec<(f64, f64)> = Vec.with_capacity(mesh.points.len())
+    // The pose as three axes, so the trigonometry happens once.
+    let ax = rotate(math.DVec3.new(v.scale, 0.0, 0.0), v.rx, v.ry, v.rz)
+    let ay = rotate(math.DVec3.new(0.0, v.scale, 0.0), v.rx, v.ry, v.rz)
+    let az = rotate(math.DVec3.new(0.0, 0.0, v.scale), v.rx, v.ry, v.rz)
+    for p in mesh.points {
+        let w = ax.scale(p.x).add(ay.scale(p.y)).add(az.scale(p.z))
+        let d = w.sub(v.eye)
+        let z = d.dot(fwd)
+        if z <= 0.01 { return } // behind the camera: nothing sensible to draw
+        world.push(w)
+        screen.push((x + size / 2.0 + focal * d.dot(right) / z, y + size / 2.0 - focal * d.dot(up) / z))
+    }
+    let base = linear(color)
+    let sun = v.sun_at.normalize_or_zero()
+    c.tri_group()
+    for f in mesh.faces {
+        let a = world[f[0]]
+        let b = world[f[1]]
+        let e = world[f[2]]
+        let n = b.sub(a).cross(e.sub(a)).normalize_or_zero()
+        let mid = a.add(b).add(e).scale(1.0 / 3.0)
+        let eye = v.eye.sub(mid).normalize_or_zero()
+        let nv = n.dot(eye)
+        if v.eye.sub(a).dot(n) <= 0.0 { continue }
+        let nl = std.num.max(n.dot(sun), 0.0)
+        let h = eye.add(sun).normalize_or_zero()
+        let g = 1.0 - std.num.max(eye.dot(h), 0.0)
+        let fresnel = 0.04 + 0.96 * g * g * g * g * g
+        let spec = if nl > 0.0 { fresnel * 0.5 / (nl + std.num.max(nv, 0.0) + 0.000001) } else { 0.0 }
+        let hemi = 0.5 * n.y + 0.5
+        let out: u32 = 0
+        for i in 0..3 {
+            let amb = v.ground[i] + (v.sky[i] - v.ground[i]) * hemi
+            let lit = (base[i] * (amb + v.sun[i] * nl) + spec * v.sun[i] * nl) / 3.141592653589793
+            out = (out << 8) | srgb8(lit)
+        }
+        c.tri(screen[f[0]], screen[f[1]], screen[f[2]], rgb(out))
+    }
+}

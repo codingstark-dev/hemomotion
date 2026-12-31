@@ -1,0 +1,343 @@
+/// The pipeline: record every frame, find what changed, paint and encode only that.
+namespace hemomotion
+
+/// Seconds between keyframes, as in motion-js.
+const GOP_SECONDS: u64 = 2
+/// Jobs a clip is cut into, roughly. More spread a busy region over more cores; each adds a slice
+/// to every picture of its GOP, which costs a few bytes per frame.
+const JOBS: u64 = 80
+
+/// What paints the frames. The implementing type holds whatever was prepared once (a mesh, parsed
+/// data); every core shares it read-only.
+pub trait Draw {
+    /// Paint frame `f`, from `f` alone: frames are recorded in parallel and in any order.
+    fn draw(art: Self, mut c: Ctx, f: f64)
+}
+
+/// The format of a video and the files it uses.
+pub struct Scene {
+    pub width: u64 = 1080
+    pub height: u64 = 1920
+    pub fps: u64 = 30
+    pub frames: u64
+    pub background: Color = Color { r: 0, g: 0, b: 0, a: 1.0 }
+    pub fonts: Vec<FontFile> = []
+    pub images: Vec<ImageFile> = []
+}
+
+@derive(Show)
+pub struct BadScene { pub why: str }
+
+pub fn Scene.validate(s: Scene) fails { BadScene } {
+    if s.width == 0 || s.height == 0 || s.width % 2 != 0 || s.height % 2 != 0 { fail BadScene { why: "width and height must be even and positive" } }
+    if s.width > 4096 || s.height > 4096 { fail BadScene { why: "width and height must be at most 4096" } }
+    if s.fps == 0 || s.fps > 240 { fail BadScene { why: "fps must be 1..=240" } }
+    if s.frames == 0 { fail BadScene { why: "there are no frames to draw" } }
+}
+
+/// Record frames `[from, to)`.
+pub fn record<S: Draw + std.Shareable>(scene: Scene, assets: Assets, from: u64, to: u64, art: S) -> Vec<Vec<Cmd>> needs { std.tasks.Tasks } {
+    let ids: Vec<u64> = []
+    for f in from..to { ids.push(f) }
+    std.tasks.par_map(ids) { f =>
+        let ctx = Ctx.new(assets, scene.width, scene.height, scene.fps)
+        art.draw(mut ctx, f.to_f64())
+        std.mem.take(mut ctx.cmds)
+    }
+}
+
+/// Mark in `dirty` (one byte per macroblock, `mbw` to a row) what `c` may touch.
+@overflow(wrap)
+priv fn mark(mut dirty: [u8], c: Cmd, mbw: u64) {
+    for y in c.y0.to_u64() / 16..(c.y1.to_u64() + 15) / 16 {
+        for x in c.x0.to_u64() / 16..(c.x1.to_u64() + 15) / 16 { dirty[y * mbw + x] = 1 }
+    }
+}
+
+/// Mark everything that differs between two frames.
+pub fn damage(old: Vec<Cmd>, new: Vec<Cmd>, mut dirty: [u8], mbw: u64) {
+    let n = new.len()
+    let m = old.len()
+    if n == m {
+        for i in 0..n {
+            if new[i] != old[i] {
+                mark(mut dirty, old[i], mbw)
+                mark(mut dirty, new[i], mbw)
+            }
+        }
+        return
+    }
+    // Commands came or went: skip the common head and tail.
+    let a: u64 = 0
+    while a < n && a < m && new[a] == old[a] { a += 1 }
+    let z: u64 = 0
+    while z < n - a && z < m - a && new[n - 1 - z] == old[m - 1 - z] { z += 1 }
+    for i in a..m - z { mark(mut dirty, old[i], mbw) }
+    for i in a..n - z { mark(mut dirty, new[i], mbw) }
+}
+
+/// One band of one GOP: an independent unit of work.
+@derive(Copy)
+struct Job { gop: u64, first: u64, count: u64, top: u64, rows: u64, work: u64 }
+
+/// A job's NAL units back to back, and how many bytes each frame took.
+struct Chunk { bytes: Vec<u8>, sizes: Vec<u64> }
+
+priv fn background(t: Target, bg: Color) -> Cmd {
+    let k = t.planes(bg)
+    Cmd { kind: .Fill, c0: k[0], c1: k[1], c2: k[2], a: 256, p: [0; 8], id: 0, face: 0, x0: 0, y0: 0, x1: 0, y1: 0 }
+}
+
+priv fn encode(j: Job, cfg: hemomotion.h264.Config, frames: Vec<Vec<Cmd>>, dirty: Vec<Vec<u8>>, bg: Cmd, lines: Outlines, assets: Assets) -> Chunk {
+    let mbw = cfg.mb_width()
+    let band = hemomotion.h264.Band.new(cfg, j.top, j.rows)
+    let strip = Strip.new(mbw * 16, 16)
+    strip.solid = Vec.filled(mbw, PAINTED)
+    let out = Chunk { bytes: Vec.with_capacity(65536), sizes: Vec.with_capacity(j.count) }
+    // Source pixels of the previous frame, to drop macroblocks that repaint to the same thing.
+    let last: Vec<hemomotion.h264.Mb> = Vec.with_capacity(mbw * j.rows)
+    for _ in 0..mbw * j.rows { last.push(hemomotion.h264.Mb.new()) }
+    // The colour of a macroblock that was solid instead, else `PAINTED`.
+    let shown: Vec<u32> = Vec.filled(mbw * j.rows, PAINTED)
+    let plain = hemomotion.h264.Mb.new()
+    for n in 0..j.count {
+        let f = j.first + n
+        let at = out.bytes.len()
+        band.begin(n, j.gop)
+        for my in 0..j.rows {
+            let top = ((j.top + my) * 16).to_i32()
+            let row = (j.top + my) * mbw
+            let mx: u64 = 0
+            while mx < mbw {
+                let from = std.bytes.find_byte(dirty[f], row + mx, row + mbw, 1) - row
+                band.skip(from - mx)
+                if from == mbw { break }
+                mx = std.bytes.find_byte(dirty[f], row + from, row + mbw, 0) - row
+                strip.paint(top, from * 16, mx * 16, bg, frames[f], lines, assets)
+                for x in from..mx {
+                    let m = my * mbw + x
+                    let was = shown[m]
+                    let c = strip.solid[x]
+                    shown[m] = c
+                    if c != PAINTED {
+                        let color = [c.to_u8(), (c >> 8).to_u8(), (c >> 16).to_u8()]
+                        plain.fill(color)
+                        if n > 0 && (c == was || band.near(x, my, plain)) { band.skip(1) } else { band.code_flat(x, my, color) }
+                        continue
+                    }
+                    let same = grab(strip, x, mut last[m]) && was == PAINTED
+                    if n > 0 && (same || band.near(x, my, last[m])) {
+                        band.skip(1)
+                    } else {
+                        band.code(x, my, last[m])
+                    }
+                }
+            }
+        }
+        band.end(mut out.bytes)
+        out.sizes.push(out.bytes.len() - at)
+    }
+    out
+}
+
+/// Copy macroblock `mx` out of the strip as 4:2:0. Returns whether `mb` held the same already.
+@inline @overflow(wrap)
+priv fn grab(s: Strip, mx: u64, mut mb: hemomotion.h264.Mb) -> bool {
+    let diff = std.simd.u8x16.splat(0)
+    for r in 0..8 {
+        let a = split(s.px, (r * 2 * s.w + mx * 16) * 4)
+        let b = split(s.px, ((r * 2 + 1) * s.w + mx * 16) * 4)
+        let c = halve(a[1], b[1], a[2], b[2])
+        diff = diff | (a[0] ^ std.simd.u8x16.load_slice(mb.y, r * 32)) | (b[0] ^ std.simd.u8x16.load_slice(mb.y, r * 32 + 16)) | (c ^ std.simd.u8x16.load_slice(mb.c, r * 16))
+        std.simd.u8x16.store_slice(a[0], mut mb.y, r * 32)
+        std.simd.u8x16.store_slice(b[0], mut mb.y, r * 32 + 16)
+        std.simd.u8x16.store_slice(c, mut mb.c, r * 16)
+    }
+    !hemomotion.h264.any_bit(diff)
+}
+
+/// Sixteen packed pixels as three planes.
+@inline(always) @overflow(wrap)
+priv fn split(p: [u8], at: u64) -> [simd<u8, 16>; 3] {
+    // Group each four pixels by plane, then put each plane's groups together.
+    let by_plane = std.simd.u8x16.from_array([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15])
+    let a = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(p, at), by_plane).to_array()
+    let b = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(p, at + 16), by_plane).to_array()
+    let c = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(p, at + 32), by_plane).to_array()
+    let d = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(p, at + 48), by_plane).to_array()
+    [
+        std.simd.u8x16.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3]]),
+        std.simd.u8x16.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7], c[4], c[5], c[6], c[7], d[4], d[5], d[6], d[7]]),
+        std.simd.u8x16.from_array([a[8], a[9], a[10], a[11], b[8], b[9], b[10], b[11], c[8], c[9], c[10], c[11], d[8], d[9], d[10], d[11]]),
+    ]
+}
+
+/// Average 2x2 blocks of rows `a` and `b` of one plane (first eight lanes) and `c` and `d` of another.
+@inline(always) @overflow(wrap)
+priv fn halve(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, d: simd<u8, 16>) -> simd<u8, 16> {
+    let x = (std.simd.i16x16.widen_u8(a) + std.simd.i16x16.widen_u8(b)).to_array()
+    let y = (std.simd.i16x16.widen_u8(c) + std.simd.i16x16.widen_u8(d)).to_array()
+    let out: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        out[i] = ((x[i * 2] + x[i * 2 + 1] + 2) >> 2).to_u8()
+        out[8 + i] = ((y[i * 2] + y[i * 2 + 1] + 2) >> 2).to_u8()
+    }
+    std.simd.u8x16.from_array(out)
+}
+
+/// Cut every GOP into bands of about equal work, the heaviest first. A macroblock row weighs as much
+/// as the part of it that changes over the GOP, and is never cut.
+@overflow(wrap)
+priv fn plan(changed: Vec<Vec<u64>>, gop: u64) -> Vec<Job> {
+    let count = changed.len()
+    let mbh = changed[0].len()
+    let gops = (count + gop - 1) / gop
+    let work: Vec<u64> = Vec.filled(gops * mbh, 0)
+    let total: u64 = 0
+    for f in 0..count {
+        for y in 0..mbh {
+            work[f / gop * mbh + y] += changed[f][y]
+            total += changed[f][y]
+        }
+    }
+    let share = total / JOBS + 1
+    let jobs: Vec<Job> = []
+    for g in 0..gops {
+        let j = Job { gop: g, first: g * gop, count: std.num.min(gop, count - g * gop), top: 0, rows: 0, work: 0 }
+        for y in 0..mbh {
+            let w = work[g * mbh + y]
+            // Close the band before a row that would overfill it.
+            if j.rows > 0 && j.work + w > share {
+                jobs.push(j)
+                j = Job { top: y, rows: 0, work: 0, ..j }
+            }
+            j.rows += 1
+            j.work += w
+        }
+        jobs.push(j)
+    }
+    jobs.sort_by_key { j => std.u64.MAX - j.work }
+    jobs
+}
+
+/// Render frames `[from, to)` to a complete MP4 file.
+pub fn video<S: Draw + std.Shareable>(scene: Scene, assets: Assets, from: u64, to: u64, qp: u32, art: S) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { mp4.TooLarge } {
+    let frames = record(scene, assets, from, to, art)
+    let lines = Outlines.build(assets.fonts, frames)
+    let cfg = hemomotion.h264.Config { width: scene.width, height: scene.height, fps: scene.fps, qp }
+    let bg = background(assets.target, scene.background)
+    let gop = scene.fps * GOP_SECONDS
+    let count = to - from
+    let gops = (count + gop - 1) / gop
+    let mbw = cfg.mb_width()
+    let mbh = cfg.mb_height()
+    let ids: Vec<u64> = []
+    for f in 0..count { ids.push(f) }
+    let dirty = std.tasks.par_map(ids) { f =>
+        let key = f % gop == 0
+        let map: Vec<u8> = Vec.filled(mbw * mbh, if key { 1 } else { 0 })
+        if !key { damage(frames[f - 1], frames[f], mut map, mbw) }
+        map
+    }
+    // How many macroblocks of each row change.
+    let changed = std.tasks.par_map(ids) { f =>
+        let rows: Vec<u64> = Vec.with_capacity(mbh)
+        for y in 0..mbh { rows.push(std.bytes.count_byte(dirty[f][y * mbw..(y + 1) * mbw], 1)) }
+        rows
+    }
+    let jobs = plan(changed, gop)
+    let chunks = std.tasks.par_map_dynamic(jobs, 1) { j => encode(j, cfg, frames, dirty, bg, lines, assets) }
+    // The chunks of each GOP, top band first.
+    let order: Vec<Vec<u64>> = []
+    for _ in 0..gops { order.push([]) }
+    for i in 0..jobs.len() { order[jobs[i].gop].push(i) }
+    for g in 0..gops { order[g].sort_by_key { i => jobs[i].top } }
+    let sizes: Vec<u64> = Vec.with_capacity(count)
+    for f in 0..count {
+        let n: u64 = 0
+        for i in order[f / gop] { n += chunks[i].sizes[f % gop] }
+        sizes.push(n)
+    }
+    // Interleave the bands of each GOP frame by frame, one buffer per GOP.
+    let parts: Vec<Vec<u8>> = [mp4.header(cfg, sizes, gop)?]
+    let gathered = std.tasks.par_map(order) { ids =>
+        let size: u64 = 0
+        for i in ids { size += chunks[i].bytes.len() }
+        let part: Vec<u8> = Vec.with_capacity(size)
+        let pos: Vec<u64> = Vec.filled(ids.len(), 0)
+        for n in 0..jobs[ids[0]].count {
+            for b in 0..ids.len() {
+                if chunks.get_view(ids[b]) is .Some(k) {
+                    part.push_bytes(k.bytes[pos[b]..pos[b] + k.sizes[n]])
+                    pos[b] += k.sizes[n]
+                }
+            }
+        }
+        part
+    }
+    for g in move gathered { parts.push(move g) }
+    parts
+}
+
+/// Paint one frame as RGBA pixels.
+pub fn still<S: Draw + std.Shareable>(scene: Scene, assets: Assets, f: f64, art: S) -> image.Image {
+    let ctx = Ctx.new(assets, scene.width, scene.height, scene.fps)
+    art.draw(mut ctx, f)
+    let frames: Vec<Vec<Cmd>> = [std.mem.take(mut ctx.cmds)]
+    let lines = Outlines.build(assets.fonts, frames)
+    let strip = Strip.new(scene.width, scene.height)
+    strip.paint(0, 0, scene.width, background(assets.target, scene.background), frames[0], lines, assets)
+    let px = std.mem.take(mut strip.px)
+    for i in 0..scene.width * scene.height { px[i * 4 + 3] = 255 }
+    image.Image { w: scene.width.to_u32(), h: scene.height.to_u32(), pixels: move px }
+}
+
+/// A frame that moves something of every kind, for the test below.
+priv fn busy_frame(assets: Assets, f: f64) -> Vec<Cmd> {
+    let c = Ctx.new(assets, 320, 240, 30)
+    // Triangles that share an edge, and one that comes and goes.
+    c.tri_group()
+    c.tri((150.0 + f, 20.0), (230.0, 90.5), (140.0, 120.0), rgb(0xff4d4d))
+    c.tri((150.0 + f, 20.0), (290.0, 30.0), (230.0, 90.5), rgb(0x803030))
+    c.fill(20.0 + f * 3.3, 30.0, 90.0, 60.0, rgba(0x3dff7a, 0.7), r: 12.0)
+    c.stroke(100.0, 50.0 + f, 120.0, 90.0, rgb(0xffcc00), 3.0, r: 9.0)
+    c.arc(200.0, 150.0, 50.0, 0.0, 30.0 + f * 9.0, rgb(0x4d9fff), 11.0)
+    c.line(0.0, 200.0, 320.0, 180.0 + f, rgb(0xffffff), 4.0)
+    c.tri_group()
+    c.tri((20.0, 150.0 + f), (90.0, 230.0), (10.0, 200.0), rgb(0x3050ff))
+    if f == 2.0 { c.circle(60.0, 190.0, 17.5, rgb(0xaa00aa)) }
+    std.mem.take(mut c.cmds)
+}
+
+test "repainting only the damage gives the same pixels as painting everything" {
+    let assets = Assets.empty(.Video)
+    let bg = background(.Video, rgb(0x203040))
+    let kept = Strip.new(320, 240)
+    let old = busy_frame(assets, 0.0)
+    let lines = Outlines.build(assets.fonts, [])
+    kept.paint(0, 0, 320, bg, old, lines, assets)
+    for f in 1..5 {
+        let new = busy_frame(assets, f.to_f64())
+        let dirty: Vec<u8> = Vec.filled(20 * 15, 0)
+        damage(old, new, mut dirty, 20)
+        let whole = Strip.new(320, 240)
+        whole.paint(0, 0, 320, bg, new, lines, assets)
+        for my in 0..15 {
+            for mx in 0..20 {
+                if dirty[my * 20 + mx] == 0 { continue }
+                let part = Strip.new(320, 16)
+                part.solid = Vec.filled(20, PAINTED)
+                part.paint((my * 16).to_i32(), mx * 16, mx * 16 + 16, bg, new, lines, assets)
+                for r in 0..16 {
+                    for x in mx * 64..mx * 64 + 64 { 
+                        let c = part.solid[mx]
+                        kept.px[(my * 16 + r) * 1280 + x] = if c == PAINTED { part.px[r * 1280 + x] } else { (c >> (x % 4 * 8).to_u32()).to_u8() }
+                    }
+                }
+            }
+        }
+        // Float rounding may move an antialiased pixel by one level.
+        for i in 0..320 * 240 * 4 { assert (kept.px[i].to_i32() - whole.px[i].to_i32()).abs() <= 1 }
+        old = move new
+    }
+}
